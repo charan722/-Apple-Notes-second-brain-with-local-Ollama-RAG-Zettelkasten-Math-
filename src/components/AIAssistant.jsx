@@ -226,6 +226,7 @@ Answer questions directly, accurately, and beautifully formatted in GitHub Markd
         const result = await executeRAGQuery({
           userQuery: cleanQuery,
           vectorStore,
+          notes,
           model: currentModel,
           topK,
           scope,

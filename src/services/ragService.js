@@ -17,25 +17,53 @@ export function cosineSimilarity(vecA, vecB) {
   return dotProduct / (Math.sqrt(normA) * Math.sqrt(normB));
 }
 
-// 2. Fetch Embedding from Ollama
-export async function getEmbedding(text, model = 'nomic-embed-text') {
+// 2. Fetch Embedding from Ollama with task prefix support
+export async function getEmbedding(text, model = 'nomic-embed-text', task = 'search_document') {
   if (!text || text.trim().length === 0) {
     return new Array(768).fill(0);
   }
-  return await generateEmbedding(text.trim(), model);
+  return await generateEmbedding(text.trim(), model, task);
 }
 
 /**
- * 3. Markdown-Aware Semantic Chunker
- * Splits text along header boundaries (#, ##, ###, ####) and paragraph boundaries
- * while preserving header hierarchy breadcrumbs and code fence integrity.
+ * LaTeX / Math Delimiter Protection
+ * Temporarily masks inline ($...$) and block ($$...$$) math equations during
+ * chunking and paragraph splitting so formulas are never severed across chunks.
+ */
+export function protectMathBlocks(text) {
+  if (!text) return { masked: '', mathBlocks: [] };
+  const mathBlocks = [];
+  const masked = text.replace(/(\$\$[\s\S]*?\$\$|\$[^\$\n]+\$)/g, (match) => {
+    const placeholder = `__MATH_BLOCK_${mathBlocks.length}__`;
+    mathBlocks.push(match);
+    return placeholder;
+  });
+  return { masked, mathBlocks };
+}
+
+export function restoreMathBlocks(text, mathBlocks) {
+  if (!text || !mathBlocks || mathBlocks.length === 0) return text;
+  let restored = text;
+  for (let i = 0; i < mathBlocks.length; i++) {
+    restored = restored.replace(`__MATH_BLOCK_${i}__`, mathBlocks[i]);
+  }
+  return restored;
+}
+
+/**
+ * 3. Markdown-Aware Semantic Chunker with Math Protection
+ * Splits text along header boundaries (#, ##, ###), Zettel dividers (---),
+ * and paragraph boundaries while strictly preserving equation integrity.
  */
 export function chunkNoteContent(content, maxChars = 500) {
   if (!content || typeof content !== 'string') return [];
   const cleanContent = content.trim();
   if (cleanContent.length === 0) return [];
 
-  const lines = cleanContent.split('\n');
+  // Protect LaTeX formulas before any splitting operations
+  const { masked, mathBlocks } = protectMathBlocks(cleanContent);
+
+  const lines = masked.split('\n');
   const sections = [];
   let currentSection = {
     sectionTitle: 'Overview',
@@ -83,20 +111,20 @@ export function chunkNoteContent(content, maxChars = 500) {
 
   const finalChunks = [];
 
-  // Sub-chunk sections that exceed maxChars while preserving code blocks
+  // Sub-chunk sections that exceed maxChars while preserving math & code blocks
   for (const sec of sections) {
     const secText = sec.lines.join('\n').trim();
     if (!secText) continue;
 
     if (secText.length <= maxChars) {
       finalChunks.push({
-        text: secText,
-        sectionTitle: sec.sectionTitle,
-        sectionPath: sec.sectionPath
+        text: restoreMathBlocks(secText, mathBlocks),
+        sectionTitle: restoreMathBlocks(sec.sectionTitle, mathBlocks),
+        sectionPath: restoreMathBlocks(sec.sectionPath, mathBlocks)
       });
     } else {
-      // Split large section by paragraph blocks (double newline)
-      const paragraphs = secText.split(/\n\n+/);
+      // Split large section by paragraph blocks (double newline) or Zettel dividers (---)
+      const paragraphs = secText.split(/(?:\n\n+|\n---\n)/);
       let buffer = '';
 
       for (const p of paragraphs) {
@@ -106,9 +134,9 @@ export function chunkNoteContent(content, maxChars = 500) {
         if ((buffer + '\n\n' + pTrimmed).length > maxChars) {
           if (buffer.trim()) {
             finalChunks.push({
-              text: buffer.trim(),
-              sectionTitle: sec.sectionTitle,
-              sectionPath: sec.sectionPath
+              text: restoreMathBlocks(buffer.trim(), mathBlocks),
+              sectionTitle: restoreMathBlocks(sec.sectionTitle, mathBlocks),
+              sectionPath: restoreMathBlocks(sec.sectionPath, mathBlocks)
             });
           }
           buffer = pTrimmed;
@@ -119,9 +147,9 @@ export function chunkNoteContent(content, maxChars = 500) {
 
       if (buffer.trim()) {
         finalChunks.push({
-          text: buffer.trim(),
-          sectionTitle: sec.sectionTitle,
-          sectionPath: sec.sectionPath
+          text: restoreMathBlocks(buffer.trim(), mathBlocks),
+          sectionTitle: restoreMathBlocks(sec.sectionTitle, mathBlocks),
+          sectionPath: restoreMathBlocks(sec.sectionPath, mathBlocks)
         });
       }
     }
@@ -130,7 +158,7 @@ export function chunkNoteContent(content, maxChars = 500) {
   // Fallback
   if (finalChunks.length === 0) {
     finalChunks.push({
-      text: cleanContent.slice(0, maxChars),
+      text: restoreMathBlocks(cleanContent.slice(0, maxChars), mathBlocks),
       sectionTitle: 'Overview',
       sectionPath: 'Overview'
     });
@@ -194,7 +222,7 @@ export async function syncVectorStore(notesList, cachedStore = [], onProgress = 
       try {
         // Prepend section breadcrumb context to vector embedding input for high semantic accuracy
         const embeddingInput = `[${pair.note.title} > ${pair.sectionPath}]\n${pair.text}`;
-        vector = await getEmbedding(embeddingInput, 'nomic-embed-text');
+        vector = await getEmbedding(embeddingInput, 'nomic-embed-text', 'search_document');
       } catch (err) {
         console.warn(`Vector embedding failed for note "${pair.note.title}":`, err);
         vector = new Array(768).fill(0);
@@ -229,10 +257,12 @@ const queryVectorCache = new Map();
 
 /**
  * 5. Hybrid Search (Dense Vectors + BM25 Sparse Search via Reciprocal Rank Fusion)
+ * with GraphRAG 1-Hop Associative Note Context Expansion
  */
 export async function performRAGRetrieval({
   userQuery,
   vectorStore = [],
+  notes = [],
   topK = 4,
   scope = 'all', // 'all', 'folder', 'active_note'
   targetNoteId = null,
@@ -321,6 +351,32 @@ export async function performRAGRetrieval({
     context = topMatches
       .map((m, idx) => `[Citation ${idx + 1}: Note "${m.noteTitle}" > ${m.sectionPath || m.sectionTitle}]\n${m.text}`)
       .join('\n\n---\n\n');
+
+    // 4. GraphRAG: 1-Hop Connected Note Context Expansion
+    if (notes && notes.length > 0) {
+      const linkedNoteTitles = new Set();
+      for (const match of topMatches) {
+        const matches = match.text.matchAll(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g);
+        for (const m of matches) {
+          if (m[1] && m[1].trim() !== match.noteTitle) {
+            linkedNoteTitles.add(m[1].trim());
+          }
+        }
+      }
+
+      if (linkedNoteTitles.size > 0) {
+        const linkedNotes = notes.filter(n => !n.isDeleted && linkedNoteTitles.has(n.title));
+        if (linkedNotes.length > 0) {
+          const graphSnippets = linkedNotes.slice(0, 3).map(n => {
+            const cleanSnippet = (n.content || '').replace(/^#+\s+/gm, '').slice(0, 200).trim();
+            return `[1-Hop Linked Note: "[[${n.title}]]"]\n${cleanSnippet}...`;
+          }).join('\n\n');
+          if (graphSnippets) {
+            context += `\n\n=== ASSOCIATED 1-HOP LINKED NOTES (GRAPHRAG) ===\n${graphSnippets}`;
+          }
+        }
+      }
+    }
   }
 
   const systemPrompt = `You are Apple Intelligence in Apple Notes.
@@ -354,6 +410,7 @@ CRITICAL INSTRUCTIONS:
 export async function executeRAGQuery({
   userQuery,
   vectorStore,
+  notes = [],
   model = 'qwen2.5-coder:7b',
   topK = 4,
   scope = 'all',
@@ -365,6 +422,7 @@ export async function executeRAGQuery({
   const retrieval = await performRAGRetrieval({
     userQuery,
     vectorStore,
+    notes,
     topK,
     scope,
     targetNoteId,

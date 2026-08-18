@@ -43,8 +43,14 @@ export async function checkOllamaHealth() {
 }
 
 // Generate embedding for a single text or batch
-export async function generateEmbedding(text, model = 'nomic-embed-text', signal = null) {
-  const payload = { model, input: text, keep_alive: '30m' };
+export async function generateEmbedding(text, model = 'nomic-embed-text', task = 'search_document', signal = null) {
+  let input = text;
+  // Use task prefix for nomic-embed-text if applicable
+  if (model.includes('nomic-embed-text') && task && typeof input === 'string') {
+    input = input.startsWith(`${task}:`) ? input : `${task}: ${input}`;
+  }
+
+  const payload = { model, input, keep_alive: '30m' };
   
   let res;
   try {
@@ -92,7 +98,8 @@ export async function streamLLMGenerate({
     keep_alive: '60m', // Keep model resident in memory to prevent cold reload delay
     options: {
       temperature: 0.3,
-      top_p: 0.9
+      top_p: 0.9,
+      num_ctx: 8192 // Ensure 8k context allocation for multi-note & math reasoning
     }
   };
 
